@@ -29,4 +29,7 @@ database = "soundtouch"
 ## 
 ```
 
-If a connection to the provided influxDB can not be established, the plugin will be disabled after some 20 retries.
+After 20 consecutive connection failures, the plugin pauses writes for one minute.
+The next matching update retries the connection. If it fails, the plugin waits
+another minute. A successful write resets the failure count. Updates received
+during a pause are skipped, not queued.
