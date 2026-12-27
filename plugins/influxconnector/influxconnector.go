@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/theovassiliou/soundtouch-golang"
@@ -50,11 +52,14 @@ type Config struct {
 // InfluxDB describes the plugin. It has a
 // Config to store the configuration
 // Plugin the plugin function
-// suspended indicates that the plugin is temporarely suspended
+// suspended indicates an explicit disable, independent of connection failures
 type InfluxDB struct {
 	Config
 	Plugin    soundtouch.PluginFunc
+	mu        sync.Mutex
 	suspended bool
+	retryAt   time.Time
+	retrying  bool
 	noOfFails int
 }
 
@@ -67,6 +72,7 @@ var influxDB = soundtouch.InfluxDB{
 }
 
 const maxNoOfFails = 20
+const retryInterval = time.Minute
 
 // NewLogger creates a new Logger plugin with the configuration
 func NewLogger(config Config) (d *InfluxDB) {
@@ -110,18 +116,38 @@ func (d *InfluxDB) SampleConfig() string { return sampleConfig }
 // Terminate indicates that no further plugin will be executed on this speaker
 func (d *InfluxDB) Terminate() bool { return false }
 
-// Disable temporarely the execution of the plugin
-func (d *InfluxDB) Disable() { d.suspended = true }
+// Disable suspends the plugin until Enable is called.
+func (d *InfluxDB) Disable() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.suspended = true
+}
 
-// Enable temporarely the execution of the plugin
-func (d *InfluxDB) Enable() { d.suspended = false }
+// Enable resumes writes without waiting for a pending retry.
+func (d *InfluxDB) Enable() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.suspended = false
+	d.retrying = false
+	d.noOfFails = 0
+	d.retryAt = time.Time{}
+}
 
-// IsEnabled returns true if the plugin is not suspened
-func (d *InfluxDB) IsEnabled() bool { return !d.suspended }
+// IsEnabled lets the dispatcher deliver updates again once the pause expires.
+func (d *InfluxDB) IsEnabled() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.canWrite()
+}
+
+// Caller must hold d.mu.
+func (d *InfluxDB) canWrite() bool {
+	return !d.suspended && !d.retrying && (d.retryAt.IsZero() || !time.Now().Before(d.retryAt))
+}
 
 // Execute runs the plugin with the given parameter
 func (d *InfluxDB) Execute(pluginName string, update soundtouch.Update, speaker soundtouch.Speaker) {
-	if d.suspended {
+	if !d.IsEnabled() {
 		return
 	}
 
@@ -142,18 +168,37 @@ func (d *InfluxDB) Execute(pluginName string, update soundtouch.Update, speaker 
 	v, _ := update.Lineproto(influxDB, &update)
 
 	if !(d.Config.DryRun) && v != "" {
+		// Only an eligible update can claim the retry across all speakers.
+		d.mu.Lock()
+		if !d.canWrite() {
+			d.mu.Unlock()
+			return
+		}
+		retryAt := d.retryAt
+		d.retrying = !retryAt.IsZero()
+		d.mu.Unlock()
+
 		result, err := influxDB.SetData("write", []byte(v))
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		// Ignore older writes that completed after a pause began.
+		if retryAt != d.retryAt {
+			return
+		}
+		d.retrying = false
 		if err != nil {
+			d.noOfFails++
 			if d.noOfFails >= maxNoOfFails {
-				d.suspended = true
-				mLogger.Errorf("Failed %v times to connect. Disabling plugin.", d.noOfFails)
+				d.retryAt = time.Now().Add(retryInterval)
+				mLogger.Errorf("Failed %v times to connect. Pausing writes for %v.", d.noOfFails, retryInterval)
 			} else {
-				d.noOfFails = d.noOfFails + 1
 				mLogger.Errorf("failed. No of fails %v", d.noOfFails)
-				return
 			}
+			return
 		}
 		d.noOfFails = 0
+		d.retryAt = time.Time{}
 		mLogger.Debugf("succeeded: %v", string(result))
 
 	} else if v != "" {
